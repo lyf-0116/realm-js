@@ -186,7 +186,7 @@ export class Results<T = unknown> extends OrderedCollection<
    * @returns `true` if the collection result is empty, `false` if not.
    */
   isEmpty(): boolean {
-    return this.internal.size() === 0;
+    return this.length === 0;
   }
 }
 

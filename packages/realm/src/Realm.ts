@@ -508,6 +508,13 @@ export class Realm {
   private schemaListeners = new RealmListeners(this, RealmEvent.Schema);
   /** @internal */
   public currentUpdateMode: UpdateMode | undefined;
+  /**
+   * Monotonically increasing identifier of the latest committed write transaction on this Realm.
+   * It advances only after a successful commit, so caches keyed on it can keep serving values
+   * within one committed state but must be considered stale once the value changes.
+   * @internal
+   */
+  private transactionGenerationValue = 0;
 
   /**
    * Create a new {@link Realm} instance, at the default path.
@@ -692,6 +699,15 @@ export class Realm {
   get isInTransaction(): boolean {
     // TODO: Consider keeping a local state in JS for this
     return this.internal.isInTransaction;
+  }
+
+  /**
+   * The identifier of the latest committed write transaction on this Realm instance.
+   * It starts at `0` and increments after every successful {@link Realm.commitTransaction}.
+   * @internal
+   */
+  get transactionGeneration(): number {
+    return this.transactionGenerationValue;
   }
 
   /**
@@ -1068,6 +1084,7 @@ export class Realm {
       throw err;
     }
     this.internal.commitTransaction();
+    this.transactionGenerationValue++;
     return result;
   }
 
@@ -1101,6 +1118,7 @@ export class Realm {
    */
   commitTransaction(): void {
     this.internal.commitTransaction();
+    this.transactionGenerationValue++;
   }
 
   /**

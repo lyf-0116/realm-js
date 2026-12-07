@@ -18,11 +18,26 @@
 
 import type { RealmObject } from "./Object";
 import type { DefaultObject } from "./schema";
-import { OBJECT_INTERNAL } from "./symbols";
+import { OBJECT_INTERNAL, OBJECT_REALM } from "./symbols";
 
 /** @internal */
 export class JSONCacheMap extends Map<number, Map<string, DefaultObject>> {
+  /**
+   * Transaction generation the cached entries belong to. Entries are only valid while the
+   * Realm stays on this committed state: any successful write transaction advances the
+   * generation and invalidates the whole cache, so a later export never observes stale values.
+   * A cache reused within the same generation (e.g. the same `toJSON` traversal) still collapses
+   * multiple occurrences of the same object into a single serialized reference.
+   */
+  private generation: number | undefined;
+
   add<T>(object: RealmObject<T>, value: DefaultObject) {
+    const generation = object[OBJECT_REALM].transactionGeneration;
+    if (this.generation !== generation) {
+      // The Realm committed since this cache was populated: drop every stale entry.
+      this.clear();
+      this.generation = generation;
+    }
     const tableKey = object[OBJECT_INTERNAL].table.key;
     let cachedMap = this.get(tableKey);
     if (!cachedMap) {
@@ -32,6 +47,11 @@ export class JSONCacheMap extends Map<number, Map<string, DefaultObject>> {
     cachedMap.set(object._objectKey(), value);
   }
   find<T>(object: RealmObject<T>) {
+    const generation = object[OBJECT_REALM].transactionGeneration;
+    if (this.generation !== generation) {
+      // Nothing in the cache belongs to the current committed state.
+      return undefined;
+    }
     return this.get(object[OBJECT_INTERNAL].table.key)?.get(object._objectKey());
   }
 }
