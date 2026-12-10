@@ -31,16 +31,49 @@ export function createUseProgress(useRealm: UseRealmHook): ({ direction, mode }:
     const [progress, setProgress] = useState<number | null>(null);
 
     useEffect(() => {
-      if (!realm.syncSession) {
+      const syncSession = realm.syncSession;
+      if (!syncSession) {
         throw new Error("No sync session found.");
       }
       const callback: EstimateProgressNotificationCallback = (estimate) => {
         setProgress(estimate);
       };
 
-      realm.syncSession.addProgressNotification(direction, mode, callback);
+      let registered = false;
+      const register = () => {
+        if (!registered) {
+          syncSession.addProgressNotification(direction, mode, callback);
+          registered = true;
+        }
+      };
+      const unregister = () => {
+        if (registered) {
+          syncSession.removeProgressNotification(callback);
+          registered = false;
+        }
+      };
 
-      return () => realm.syncSession?.removeProgressNotification(callback);
+      // Re-register after a reconnect (including resuming a paused session
+      // when the app returns from the background).
+      const onConnectionChange = (state: string) => {
+        if (state === "connected") {
+          unregister();
+          register();
+        }
+      };
+
+      register();
+      const canObserveConnection = typeof syncSession.addConnectionNotification === "function";
+      if (canObserveConnection) {
+        syncSession.addConnectionNotification(onConnectionChange);
+      }
+
+      return () => {
+        if (canObserveConnection) {
+          syncSession.removeConnectionNotification(onConnectionChange);
+        }
+        unregister();
+      };
     }, [realm, direction, mode]);
 
     return progress;

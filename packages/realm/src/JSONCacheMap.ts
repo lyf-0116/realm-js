@@ -18,11 +18,23 @@
 
 import type { RealmObject } from "./Object";
 import type { DefaultObject } from "./schema";
-import { OBJECT_INTERNAL } from "./symbols";
+import { OBJECT_INTERNAL, OBJECT_REALM } from "./symbols";
 
 /** @internal */
 export class JSONCacheMap extends Map<number, Map<string, DefaultObject>> {
+  /**
+   * Transaction generation the cached entries belong to. Entries are only
+   * valid while the Realm stays on this committed state. A successful commit
+   * advances the generation and invalidates the cache.
+   */
+  private generation: number | undefined;
+
   add<T>(object: RealmObject<T>, value: DefaultObject) {
+    const generation = object[OBJECT_REALM].transactionGeneration;
+    if (this.generation !== generation) {
+      this.clear();
+      this.generation = generation;
+    }
     const tableKey = object[OBJECT_INTERNAL].table.key;
     let cachedMap = this.get(tableKey);
     if (!cachedMap) {
@@ -32,6 +44,10 @@ export class JSONCacheMap extends Map<number, Map<string, DefaultObject>> {
     cachedMap.set(object._objectKey(), value);
   }
   find<T>(object: RealmObject<T>) {
+    const generation = object[OBJECT_REALM].transactionGeneration;
+    if (this.generation !== generation) {
+      return undefined;
+    }
     return this.get(object[OBJECT_INTERNAL].table.key)?.get(object._objectKey());
   }
 }

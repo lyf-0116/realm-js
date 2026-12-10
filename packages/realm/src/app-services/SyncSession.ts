@@ -328,9 +328,51 @@ const CONNECTION_LISTENERS = new Listeners<
   },
 });
 
+const SYNC_SESSIONS = new Set<binding.WeakRef<SyncSession>>();
+const PAUSED_SYNC_SCOPES = new Set<string>();
+let syncSessionRegistrations = 0;
+
+function getSyncScope(internal: binding.SyncSession): string | null {
+  try {
+    const appUser = binding.Helpers.syncUserAsAppUser(internal.user);
+    const user = appUser as unknown as { id?: string; userId?: string } | null;
+    const userId = user?.id ?? user?.userId ?? "unknown-user";
+    const { partitionValue, flxSyncRequested } = internal.config;
+    return `${userId}:${flxSyncRequested ? "flexible" : partitionValue ?? "null"}`;
+  } catch {
+    return null;
+  }
+}
+
+function forEachLiveSession(scope: string, callback: (session: SyncSession) => void) {
+  for (const ref of SYNC_SESSIONS) {
+    const session = ref.deref();
+    if (!session) {
+      SYNC_SESSIONS.delete(ref);
+    } else if (session.scope === scope) {
+      callback(session);
+    }
+  }
+}
+
+function registerSyncSession(session: SyncSession) {
+  SYNC_SESSIONS.add(new binding.WeakRef(session));
+  // Weak references to garbage-collected wrappers would otherwise accumulate
+  // for the lifetime of the process.
+  if (++syncSessionRegistrations % 64 === 0) {
+    for (const ref of SYNC_SESSIONS) {
+      if (!ref.deref()) {
+        SYNC_SESSIONS.delete(ref);
+      }
+    }
+  }
+}
+
 export class SyncSession {
   /** @internal */
   private weakInternal: binding.WeakSyncSession;
+  /** @internal */
+  public readonly scope: string | null;
   /** @internal */
   public withInternal<Ret = void>(cb: (syncSession: binding.SyncSession) => Ret) {
     return this.weakInternal.withDeref((syncSession) => {
@@ -341,7 +383,12 @@ export class SyncSession {
 
   /** @internal */
   constructor(internal: binding.SyncSession) {
+    this.scope = getSyncScope(internal);
     this.weakInternal = internal.weaken();
+    registerSyncSession(this);
+    if (this.scope && PAUSED_SYNC_SCOPES.has(this.scope)) {
+      this.withInternal((session) => session.forceClose());
+    }
   }
 
   // TODO: Return the `error_handler`
@@ -442,6 +489,10 @@ export class SyncSession {
   /**
    * Pause a sync session.
    *
+   * Every open session for the same user and partition, as well as sessions
+   * opened while paused, is kept disconnected until {@link SyncSession.resume}
+   * is called.
+   *
    * This method is asynchronous so in order to know when the session has started you will need
    * to add a connection notification with {@link SyncSession.addConnectionNotification | addConnectionNotification}.
    *
@@ -451,6 +502,14 @@ export class SyncSession {
    */
   pause() {
     this.withInternal((internal) => internal.forceClose());
+    if (this.scope) {
+      PAUSED_SYNC_SCOPES.add(this.scope);
+      forEachLiveSession(this.scope, (session) => {
+        if (session !== this) {
+          session.withInternal((internal) => internal.forceClose());
+        }
+      });
+    }
   }
 
   /**
@@ -465,6 +524,14 @@ export class SyncSession {
    */
   resume() {
     this.withInternal((internal) => internal.reviveIfNeeded());
+    if (this.scope) {
+      PAUSED_SYNC_SCOPES.delete(this.scope);
+      forEachLiveSession(this.scope, (session) => {
+        if (session !== this) {
+          session.withInternal((internal) => internal.reviveIfNeeded());
+        }
+      });
+    }
   }
 
   /**

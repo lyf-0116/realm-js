@@ -79,6 +79,14 @@ export class ProgressRealmPromise implements Promise<Realm> {
   private handle = new PromiseHandle<Realm>();
   /** @internal */
   private timeoutPromise: TimeoutPromise<Realm> | null = null;
+  /** @internal */
+  private lastTransferred = 0;
+  /** @internal */
+  private lastTransferable = 0;
+  /** @internal */
+  private lastProgressEstimate = 0;
+  /** @internal */
+  private hasProgress = false;
   /**
    * Token used for unregistering the progress notifier.
    * @internal
@@ -125,6 +133,7 @@ export class ProgressRealmPromise implements Promise<Realm> {
                 await subscriptions.waitForSynchronization();
               }
             }
+            this.emitCompletion();
             return realm;
           })
           .then(this.handle.resolve, (err) => {
@@ -173,12 +182,11 @@ export class ProgressRealmPromise implements Promise<Realm> {
    */
   progress(callback: ProgressNotificationCallback): this {
     this.listeners.add(callback);
-    // TODO: Is the manual triggering necessary? It was meant to mimic the
-    //       same behavior experienced prior to having the estimate notifier.
-    if (isEstimateProgressNotificationCallback(callback)) {
-      callback(1.0);
-    } else {
-      callback(0.0, 0.0);
+    // Replay the latest known value. This is important when a listener is
+    // registered after the open task has already started (for example after
+    // the app returns from the background).
+    if (this.hasProgress) {
+      this.notifyProgress(callback);
     }
     return this;
   }
@@ -189,14 +197,27 @@ export class ProgressRealmPromise implements Promise<Realm> {
 
   /** @internal */
   private emitProgress(transferredArg: binding.Int64, transferableArg: binding.Int64, progressEstimate: number) {
-    const transferred = binding.Int64.intToNum(transferredArg);
-    const transferable = binding.Int64.intToNum(transferableArg);
+    this.lastTransferred = binding.Int64.intToNum(transferredArg);
+    this.lastTransferable = binding.Int64.intToNum(transferableArg);
+    this.lastProgressEstimate = progressEstimate;
+    this.hasProgress = true;
     for (const listener of this.listeners) {
-      if (isEstimateProgressNotificationCallback(listener)) {
-        listener(progressEstimate);
-      } else {
-        listener(transferred, transferable);
-      }
+      this.notifyProgress(listener);
+    }
+  }
+
+  /** @internal */
+  private emitCompletion() {
+    const transferred = Math.max(this.lastTransferred, this.lastTransferable);
+    this.emitProgress(binding.Int64.numToInt(transferred), binding.Int64.numToInt(transferred), 1);
+  }
+
+  /** @internal */
+  private notifyProgress(callback: ProgressNotificationCallback) {
+    if (isEstimateProgressNotificationCallback(callback)) {
+      callback(this.lastProgressEstimate);
+    } else {
+      callback(this.lastTransferred, this.lastTransferable);
     }
   }
 

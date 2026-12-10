@@ -508,6 +508,15 @@ export class Realm {
   private schemaListeners = new RealmListeners(this, RealmEvent.Schema);
   /** @internal */
   public currentUpdateMode: UpdateMode | undefined;
+  /**
+   * Monotonically increasing identifier of the latest committed write
+   * transaction on this Realm. Caches keyed on it can safely serve values for
+   * one committed state and must be invalidated when it changes.
+   * @internal
+   */
+  private transactionGenerationValue = 0;
+  /** @internal */
+  private isCommittingTransaction = false;
 
   /**
    * Create a new {@link Realm} instance, at the default path.
@@ -560,6 +569,9 @@ export class Realm {
       binding.Helpers.setBindingContext(this.internal, {
         didChange: (r) => {
           r.verifyOpen();
+          if (!this.isCommittingTransaction) {
+            this.transactionGenerationValue++;
+          }
           this.changeListeners.notify();
         },
         schemaDidChange: (r) => {
@@ -692,6 +704,14 @@ export class Realm {
   get isInTransaction(): boolean {
     // TODO: Consider keeping a local state in JS for this
     return this.internal.isInTransaction;
+  }
+
+  /**
+   * The identifier of the latest committed write transaction on this Realm.
+   * @internal
+   */
+  get transactionGeneration(): number {
+    return this.transactionGenerationValue;
   }
 
   /**
@@ -1067,7 +1087,13 @@ export class Realm {
       this.internal.cancelTransaction();
       throw err;
     }
-    this.internal.commitTransaction();
+    this.isCommittingTransaction = true;
+    try {
+      this.internal.commitTransaction();
+    } finally {
+      this.isCommittingTransaction = false;
+    }
+    this.transactionGenerationValue++;
     return result;
   }
 
@@ -1100,7 +1126,13 @@ export class Realm {
    * @see {@link beginTransaction}
    */
   commitTransaction(): void {
-    this.internal.commitTransaction();
+    this.isCommittingTransaction = true;
+    try {
+      this.internal.commitTransaction();
+    } finally {
+      this.isCommittingTransaction = false;
+    }
+    this.transactionGenerationValue++;
   }
 
   /**

@@ -17,7 +17,7 @@
 ////////////////////////////////////////////////////////////////////////////
 
 import Realm from "realm";
-import { renderHook } from "@testing-library/react-native";
+import { act, renderHook, waitFor } from "@testing-library/react-native";
 
 import { createUseQuery } from "../useQuery";
 import { profileHook } from "./profileHook";
@@ -89,6 +89,23 @@ describe("useQuery", () => {
     expect(collection).not.toBeNull();
     expect(collection.length).toBe(6);
     expect(collection[0]).toEqual(collection?.[0]);
+  });
+  it("receives changes committed while its listener is being installed", async () => {
+    const realm = context.realm;
+    realm.beginTransaction();
+    realm.create("dog", { _id: 7, name: "Seven", color: "black", age: 1, gender: "female" });
+
+    const { result } = renderHook(() => useQuery<IDog>("dog"));
+    expect(result.current.length).toBe(7);
+
+    // This commit happens after useQuery created its collection but before
+    // Realm allowed the collection listener to be installed.
+    await act(async () => {
+      realm.create("dog", { _id: 8, name: "Eight", color: "white", age: 2, gender: "male" });
+      realm.commitTransaction();
+    });
+
+    await waitFor(() => expect(result.current.length).toBe(8));
   });
   it("should return undefined indexes that are out of bounds", () => {
     const { result } = renderHook(() => useQuery<IDog>("dog"));

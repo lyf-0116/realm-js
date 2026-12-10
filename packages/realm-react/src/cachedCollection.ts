@@ -73,6 +73,88 @@ type CachedCollectionArgs<T> = {
 };
 
 /**
+ * Adds a listener once it is safe to do so. Realm does not allow adding
+ * collection/object listeners from within a write transaction, but simply
+ * deferring the registration can miss changes committed in the meantime.
+ * In that case we wait for the next Realm commit, install the listener, and
+ * explicitly invalidate the caller's cache so the missed changes are observed.
+ */
+export function addListenerAfterTransaction({
+  realm,
+  addListener,
+  removeListener,
+  onMissedChanges,
+}: {
+  realm: Realm;
+  addListener: () => void;
+  removeListener: () => void;
+  onMissedChanges: () => void;
+}): () => void {
+  let disposed = false;
+  let added = false;
+  let deferred = false;
+  let deferredHandle: ReturnType<typeof setImmediate> | undefined;
+
+  const install = () => {
+    if (disposed || added) {
+      return;
+    }
+    addListener();
+    added = true;
+  };
+
+  const installAfterTransaction = () => {
+    deferred = false;
+    if (disposed) {
+      return;
+    }
+    if (realm.isClosed || realm.isInTransaction) {
+      return;
+    }
+    install();
+    onMissedChanges();
+  };
+
+  const onRealmChange = () => {
+    if (disposed) {
+      return;
+    }
+    realm.removeListener("change", onRealmChange);
+    installAfterTransaction();
+  };
+
+  if (!realm.isInTransaction) {
+    install();
+  } else if (typeof realm.addListener === "function") {
+    deferred = true;
+    realm.addListener("change", onRealmChange);
+  } else {
+    deferred = true;
+    deferredHandle = setImmediate(function waitForTransactionToFinish() {
+      if (disposed || !realm.isInTransaction) {
+        installAfterTransaction();
+      } else {
+        deferredHandle = setImmediate(waitForTransactionToFinish);
+      }
+    });
+  }
+
+  return () => {
+    disposed = true;
+    if (deferred && typeof realm.addListener === "function" && !realm.isClosed) {
+      realm.removeListener("change", onRealmChange);
+    }
+    if (deferredHandle) {
+      clearImmediate(deferredHandle);
+      deferredHandle = undefined;
+    }
+    if (added) {
+      removeListener();
+    }
+  };
+}
+
+/**
  * Creates a proxy around a {@link Realm.Collection} that will create new {@link Realm.Object}
  * references on any relevant change (update, insert, deletion) and return the same
  * object reference if no changes have occurred since the last access.
@@ -182,26 +264,26 @@ export function createCachedCollection<T extends Realm.Object<any>>({
     }
   };
 
-  let setImmediateId: ReturnType<typeof setImmediate> | undefined = undefined;
+  let removeListener: (() => void) | undefined;
   if (!isDerived) {
-    // If we are in a transaction, then push adding the listener to the event loop.  This will allow the write transaction to finish.
-    // see https://github.com/realm/realm-js/issues/4375
-    if (realm.isInTransaction) {
-      setImmediateId = setImmediate(() => {
-        collection.addListener(listenerCallback, keyPaths);
-      });
-    } else {
-      collection.addListener(listenerCallback, keyPaths);
-    }
+    removeListener = addListenerAfterTransaction({
+      realm,
+      addListener: () => collection.addListener(listenerCallback, keyPaths),
+      removeListener: () => collection.removeListener(listenerCallback),
+      onMissedChanges: () => {
+        // Changes committed before the listener was installed cannot be
+        // reported through the change set, so discard every cached object.
+        objectCache.clear();
+        updatedRef.current = true;
+        updateCallback();
+      },
+    });
   }
 
   const tearDown = () => {
     if (!isDerived) {
-      if (setImmediateId) {
-        clearImmediate(setImmediateId);
-        setImmediateId = undefined;
-      }
-      collection.removeListener(listenerCallback);
+      removeListener?.();
+      removeListener = undefined;
       objectCache.clear();
     }
   };

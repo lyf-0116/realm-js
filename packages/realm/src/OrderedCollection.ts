@@ -89,15 +89,22 @@ export type CollectionChangeCallback<T = unknown, EntryType extends [unknown, un
 
 const DEFAULT_PROPERTY_DESCRIPTOR: PropertyDescriptor = { configurable: true, enumerable: true, writable: true };
 const PROXY_HANDLER: ProxyHandler<OrderedCollection> = {
-  // TODO: Consider executing the `parseInt` first to optimize for index access over accessing a member on the list
   get(target, prop) {
     if (Reflect.has(target, prop)) {
       return Reflect.get(target, prop);
     } else if (typeof prop === "string") {
       const index = Number.parseInt(prop, 10);
-      // TODO: Consider catching an error from access out of bounds, instead of checking the length, to optimize for the hot path
-      if (!Number.isNaN(index) && index >= 0 && index < target.length) {
-        return target.get(index);
+      // Only non-negative integers are collection indices. Bounds are enforced
+      // by Core in `get()`, avoiding an extra native size() call on the hot path.
+      if (Number.isInteger(index) && index >= 0) {
+        try {
+          return target.get(index);
+        } catch (err) {
+          if (index >= target.length) {
+            return undefined;
+          }
+          throw err;
+        }
       }
     }
   },
@@ -130,7 +137,7 @@ const PROXY_HANDLER: ProxyHandler<OrderedCollection> = {
       return Reflect.getOwnPropertyDescriptor(target, prop);
     } else if (typeof prop === "string") {
       const index = Number.parseInt(prop, 10);
-      if (index < target.length) {
+      if (index >= 0 && Number.isInteger(index) && index < target.length) {
         return DEFAULT_PROPERTY_DESCRIPTOR;
       }
     }
@@ -244,6 +251,22 @@ export abstract class OrderedCollection<
   private declare mixedToBinding: (value: unknown, options: { isQueryArg: boolean }) => binding.MixedArg;
 
   /**
+   * Materialize the collection from a single frozen snapshot.
+   * Reading the length once and bypassing the index proxy keeps large
+   * materializations from paying a native call per element.
+   * @internal
+   */
+  private asArray(): T[] {
+    const snapshot = this.snapshot();
+    const size = snapshot.length;
+    const result: T[] = new Array(size);
+    for (let i = 0; i < size; i++) {
+      result[i] = snapshot.get(i);
+    }
+    return result;
+  }
+
+  /**
    * Get an element of the collection.
    * @internal
    */
@@ -264,7 +287,7 @@ export abstract class OrderedCollection<
   toJSON(): Array<DefaultObject>;
   /** @internal */
   toJSON(_?: string, cache = new JSONCacheMap()): Array<DefaultObject> {
-    return this.map((item, index) => {
+    return this.asArray().map((item, index) => {
       if (item instanceof RealmObject) {
         return item.toJSON(index.toString(), cache);
       } else {
@@ -278,7 +301,7 @@ export abstract class OrderedCollection<
    * @returns An iterator with all keys in the collection.
    */
   *keys(): Generator<number> {
-    const size = this.results.size();
+    const size = this.snapshot().length;
     for (let i = 0; i < size; i++) {
       yield i;
     }
@@ -290,8 +313,9 @@ export abstract class OrderedCollection<
    */
   *values(): Generator<T> {
     const snapshot = this.snapshot();
-    for (const i of this.keys()) {
-      yield snapshot[i];
+    const size = snapshot.length;
+    for (let i = 0; i < size; i++) {
+      yield snapshot.get(i);
     }
   }
 
@@ -303,7 +327,7 @@ export abstract class OrderedCollection<
     const snapshot = this.snapshot();
     const size = snapshot.length;
     for (let i = 0; i < size; i++) {
-      yield [i, snapshot[i]] as EntryType;
+      yield [i, snapshot.get(i)] as EntryType;
     }
   }
 
@@ -347,14 +371,14 @@ export abstract class OrderedCollection<
    * @returns A string representation of the collection.
    */
   toString(): string {
-    return [...this].toString();
+    return this.asArray().toString();
   }
   /**
    * @see {@link https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/toLocaleString | Array.prototype.toLocaleString()}
    * @returns A localized string representation of the collection.
    */
   toLocaleString(): string {
-    return [...this].toLocaleString();
+    return this.asArray().toLocaleString();
   }
   /**
    * @see {@link https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/concat | Array.prototype.concat()}
@@ -369,7 +393,7 @@ export abstract class OrderedCollection<
    */
   concat(...items: (T | ConcatArray<T>)[]): T[];
   concat(...items: any[]): T[] {
-    return [...this].concat(...items);
+    return this.asArray().concat(...items);
   }
   /**
    * @see {@link https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/join | Array.prototype.join()}
@@ -377,7 +401,7 @@ export abstract class OrderedCollection<
    * @returns A string representing the elements of the collection.
    */
   join(separator?: string): string {
-    return [...this].join(separator);
+    return this.asArray().join(separator);
   }
   /**
    * @see {@link https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/slice | Array.prototype.slice()}
@@ -386,7 +410,7 @@ export abstract class OrderedCollection<
    * @returns A new array containing the elements between the start and end indices.
    */
   slice(start?: number, end?: number): T[] {
-    return [...this].slice(start, end);
+    return this.asArray().slice(start, end);
   }
   /**
    * @see {@link https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/indexOf | Array.prototype.indexOf()}
@@ -417,7 +441,7 @@ export abstract class OrderedCollection<
    * @returns The last index at which a given element can be found in the collection, or -1 if it is not present. The collection is searched backwards, starting at `fromIndex`.
    */
   lastIndexOf(searchElement: T, fromIndex?: number): number {
-    return [...this].lastIndexOf(searchElement, fromIndex);
+    return this.asArray().lastIndexOf(searchElement, fromIndex);
   }
   /**
    * @see {@link https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/every | Array.prototype.every()}
@@ -443,7 +467,7 @@ export abstract class OrderedCollection<
    */
   every(predicate: (value: T, index: number, array: readonly T[]) => unknown, thisArg?: any): boolean;
   every(predicate: any, thisArg?: any): boolean {
-    return [...this].every(predicate, thisArg);
+    return this.asArray().every(predicate, thisArg);
   }
   /**
    * @see {@link https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/some | Array.prototype.some()}
@@ -455,7 +479,7 @@ export abstract class OrderedCollection<
    * @returns `true` if the callback function returns a truthy value for any collection element; otherwise, `false`.
    */
   some(predicate: (value: T, index: number, array: readonly T[]) => unknown, thisArg?: any): boolean {
-    return [...this].some(predicate, thisArg);
+    return this.asArray().some(predicate, thisArg);
   }
   /**
    * @see {@link https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/forEach | Array.prototype.forEach()}
@@ -466,7 +490,7 @@ export abstract class OrderedCollection<
    * @params thisArg - An object to which the `this` keyword can refer in the `callbackfn` function. If `thisArg` is omitted, `undefined` is used as the `this` value.
    */
   forEach(callbackfn: (value: T, index: number, array: readonly T[]) => void, thisArg?: any): void {
-    return [...this].forEach(callbackfn, thisArg);
+    return this.asArray().forEach(callbackfn, thisArg);
   }
   /**
    * @see {@link https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/map | Array.prototype.map()}
@@ -478,7 +502,7 @@ export abstract class OrderedCollection<
    * @returns A new array containing the results of calling the `callbackfn` function on each element in the collection.
    */
   map<U>(callbackfn: (value: T, index: number, array: readonly T[]) => U, thisArg?: any): U[] {
-    return [...this].map(callbackfn, thisArg);
+    return this.asArray().map(callbackfn, thisArg);
   }
   /**
    * @see {@link https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/filter | Array.prototype.filter()}
@@ -501,7 +525,7 @@ export abstract class OrderedCollection<
    */
   filter(predicate: (value: T, index: number, array: readonly T[]) => unknown, thisArg?: any): T[];
   filter<S extends T>(predicate: any, thisArg?: any): T[] | S[] {
-    return [...this].filter(predicate, thisArg);
+    return this.asArray().filter(predicate, thisArg);
   }
   /**
    * @see {@link https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/reduce | Array.prototype.reduce()}
@@ -543,7 +567,7 @@ export abstract class OrderedCollection<
     initialValue: U,
   ): U;
   reduce<U>(callbackfn: any, initialValue?: any): T | U {
-    return [...this].reduce(callbackfn, initialValue);
+    return this.asArray().reduce(callbackfn, initialValue);
   }
   /**
    * @see {@link https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/reduceRight | Array.prototype.reduceRight()}
@@ -585,7 +609,7 @@ export abstract class OrderedCollection<
     initialValue: U,
   ): U;
   reduceRight<U>(callbackfn: any, initialValue?: any): T | U {
-    return [...this].reduceRight(callbackfn, initialValue);
+    return this.asArray().reduceRight(callbackfn, initialValue);
   }
 
   /**
@@ -612,7 +636,7 @@ export abstract class OrderedCollection<
    */
   find<T>(predicate: (value: T, index: number, obj: T[]) => unknown, thisArg?: any): T | undefined;
   find(predicate: (value: T, index: number, obj: T[]) => boolean, thisArg?: any): T | undefined {
-    return [...this].find(predicate, thisArg);
+    return this.asArray().find(predicate, thisArg);
   }
   /**
    * @see {@link https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/findIndex | Array.prototype.findIndex()}
@@ -624,7 +648,7 @@ export abstract class OrderedCollection<
    * @returns The index of the first element in the array that satisfies the provided testing function. Otherwise, -1 is returned.
    */
   findIndex(predicate: (value: T, index: number, obj: readonly T[]) => unknown, thisArg?: any): number {
-    return [...this].findIndex(predicate, thisArg);
+    return this.asArray().findIndex(predicate, thisArg);
   }
   // TODO: Implement support for RealmObjects, by comparing their #objectKey values
   /**
@@ -650,7 +674,7 @@ export abstract class OrderedCollection<
     callback: (this: This, value: T, index: number, array: T[]) => U | readonly U[],
     thisArg?: This,
   ): U[] {
-    return [...this].flatMap(callback, thisArg);
+    return this.asArray().flatMap(callback, thisArg);
   }
   /**
    * @see {@link https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/flat | Array.prototype.flat()}
@@ -667,7 +691,7 @@ export abstract class OrderedCollection<
    * @returns The element at the given index in the array; `undefined` if there is no element at the given index.
    */
   at(index: number): T | undefined {
-    return [...this].at(index);
+    return this.asArray().at(index);
   }
 
   /* eslint-enable @typescript-eslint/no-explicit-any */
@@ -700,7 +724,7 @@ export abstract class OrderedCollection<
    * @returns `true` if the collection is empty, `false` if not.
    */
   isEmpty(): boolean {
-    return this.results.size() === 0;
+    return this.length === 0;
   }
 
   /**

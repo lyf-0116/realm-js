@@ -18,7 +18,7 @@
 
 import Realm from "realm";
 
-import { createCachedCollection } from "./cachedCollection";
+import { addListenerAfterTransaction, createCachedCollection } from "./cachedCollection";
 
 /**
  * Arguments object for `cachedObject`.
@@ -140,21 +140,24 @@ export function createCachedObject({
     }
   };
 
+  let removeListener: (() => void) | undefined;
+
   // We cannot add a listener to an invalid object
   if (object.isValid()) {
-    // If we are in a transaction, then push adding the listener to the event loop.  This will allow the write transaction to finish.
-    // see https://github.com/realm/realm-js/issues/4375
-    if (realm.isInTransaction) {
-      setImmediate(() => {
-        object.addListener(listenerCallback, keyPaths);
-      });
-    } else {
-      object.addListener(listenerCallback, keyPaths);
-    }
+    removeListener = addListenerAfterTransaction({
+      realm,
+      addListener: () => object.addListener(listenerCallback, keyPaths),
+      removeListener: () => object.removeListener(listenerCallback),
+      onMissedChanges: () => {
+        updatedRef.current = true;
+        updateCallback();
+      },
+    });
   }
 
   const tearDown = () => {
-    object.removeListener(listenerCallback);
+    removeListener?.();
+    removeListener = undefined;
     for (const listTearDown of listTearDowns) {
       listTearDown();
     }
